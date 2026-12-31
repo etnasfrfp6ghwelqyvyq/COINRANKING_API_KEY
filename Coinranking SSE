@@ -474,15 +474,3 @@ Add this section before the 404 condition: if (
     return;
   }
 }
-
-
-
-
-
-
-
-
-
-
-
-
