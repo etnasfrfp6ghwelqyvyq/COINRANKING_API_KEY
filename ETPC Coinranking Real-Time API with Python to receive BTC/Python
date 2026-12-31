@@ -1,0 +1,96 @@
+Install Python packages/Create a requirements.txt file/websocket-client/Installation:pip install -r requirements.txt Install additional dotenv:pip install python-dotenv 
+
+Create main.py
+
+import os
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+
+import websocket
+from dotenv import load_dotenv
+
+load_dotenv()
+
+API_KEY = os.getenv("COINRANKING_API_KEY")
+
+if not API_KEY:
+    raise RuntimeError("Missing COINRANKING_API_KEY")
+
+URL = (
+    "wss://api.coinranking.com/v2/real-time/rates"
+    f"?x-access-token={API_KEY}"
+)
+
+DATA_DIR = Path("data")
+DATA_DIR.mkdir(exist_ok=True)
+
+DATA_FILE = DATA_DIR / "rates.jsonl"
+
+
+def on_open(ws):
+    print("ETPC: Connected")
+
+    ws.send(json.dumps({
+        "throttle": "10s",
+        "currencyUuids": [
+            "Qwsogvtv82FCd",  # BTC
+            "razxDUgYGNAdQ"   # ETH
+        ]
+    }))
+
+
+def on_message(ws, message):
+    try:
+        data = json.loads(message)
+
+        record = {
+            "timestamp": datetime.now(
+                timezone.utc
+            ).isoformat(),
+            "data": data
+        }
+
+        with DATA_FILE.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+        print(json.dumps(record, indent=2))
+
+    except json.JSONDecodeError:
+        print("Received non-JSON message:", message)
+
+
+def on_error(ws, error):
+    print("WebSocket error:", error)
+
+
+def on_close(ws, code, message):
+    print("Connection closed:", code, message)
+
+
+if __name__ == "__main__":
+    ws = websocket.WebSocketApp(
+        URL,
+        on_open=on_open,
+        on_message=on_message,
+        on_error=on_error,
+        on_close=on_close
+    )
+
+    ws.run_forever(// Subscriptions in the connection URL
+const socket = new WebSocket(
+  'wss://api.coinranking.com/v2/real-time/rates' +
+  '?x-access-token=YOUR_KEY' +
+  '&currency-uuids[]=Qwsogvtv82FCd' +   // Bitcoin
+  '&currency-uuids[]=razxDUgYGNAdQ'   // Ethereum
+);
+
+socket.onmessage = (event) => {
+  const rate = JSON.parse(event.data);
+  console.log(rate.currencyUuid, rate.price);
+};)
+
+gitignore.env
+__pycache__/
+data/
+*.pyc.ETPC WebSocket Confirmation
