@@ -1,0 +1,488 @@
+The key point is switching from the Python WebSocket to SSE via Node.js Server
+
+System Structure
+ETPC Dashboard
+Browser / Frontend
+Node.js Proxy :3000
+Store API Keys in the Environment
+Coinranking API
+Real-Time Rates 
+
+Install ETPC Server Create a server.mjs file
+
+
+import http from "node:http";
+import { Readable } from "node:stream";
+
+const API_KEY = process.env.COINRANKING_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("Missing COINRANKING_API_KEY");
+}
+
+const ALLOWED_UUIDS = new Set([
+  "Qwsogvtv82FCd", // BTC
+  "razxDUgYGNAdQ"  // ETH
+]);
+
+http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://localhost");
+
+  if (url.pathname !== "/stream/rates") {
+    res.writeHead(404).end();
+    return;
+  }
+
+  if (req.method !== "GET") {
+    res.writeHead(405).end();
+    return;
+  }
+
+  const uuids = url.searchParams.getAll("currency-uuids[]");
+
+  if (
+    !uuids.length ||
+    uuids.some(id => !ALLOWED_UUIDS.has(id))
+  ) {
+    res.writeHead(400).end("Invalid currency UUID");
+    return;
+  }
+
+  const controller = new AbortController();
+  res.once("close", () => controller.abort());
+
+  try {
+    const params = new URLSearchParams();
+
+    for (const id of uuids) {
+      params.append("currency-uuids[]", id);
+    }
+
+    const upstream = await fetch(
+      `https://api.coinranking.com/v2/real-time/sse/rates?${params}`,
+      {
+        headers: {
+          "x-access-token": API_KEY
+        },
+        signal: controller.signal
+      }
+    );
+
+    if (!upstream.ok || !upstream.body) {
+      res.writeHead(upstream.status || 502).end();
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive"
+    });
+
+    Readable.fromWeb(upstream.body)
+      .on("error", () => res.end())
+      .pipe(res);
+
+  } catch (error) {
+    if (!res.destroyed) {
+      res.writeHead(502).end("Upstream error");
+    }
+  }
+}).listen(3000, () => {
+  console.log("ETPC SSE Server running on port 3000");
+});
+
+Set API Key:export COINRANKING_API_KEY="YOUR_API_KEY"node server.mjs
+
+Connect to ETPC Dashboard Use EventSource:
+
+
+const stream = new EventSource(
+  "/stream/rates?currency-uuids%5B%5D=Qwsogvtv82FCd&currency-uuids%5B%5D=razxDUgYGNAdQ"
+);
+
+stream.onmessage = (event) => {
+  try {
+    const data = JSON.parse(event.data);
+    console.log("ETPC LIVE:", data);
+  } catch (error) {
+    console.error("Invalid SSE data", error);
+  }
+};
+
+stream.onerror = (error) => {
+  console.error("SSE connection error", error);
+};
+
+ETPC Unified Backend combines two parts of the system: 
+Coinranking SSE — Get BTC/ETH prices in real-time
+Paybis Payment Monitor — stores and tracks 10,000 USD → 9,291.752619 USDT transactions
+Ethereum Verification — Preparing to verify transactions on the Blockchain
+ETPC API — Consolidates data on a single backend
+The system is read-only, no money is sent, no transactions are made, and the status does not change to Confirmed autonomously. 
+
+Project Structure 
+
+ETPC/
+├── server.mjs
+├── package.json
+├── .env
+├── .gitignore
+├── data/
+│   └── payment.json
+└── public/
+    └── index.html
+
+Install dependencies package.json file
+
+
+{
+  "name": "etpc-unified-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7"
+  }
+}
+
+.env file
+
+COINRANKING_API_KEY=YOUR_API_KEY
+PORT=3000
+
+.gitignore file
+
+.env
+node_modules/ 
+data/ 
+
+Main backend — server.mjs 
+
+
+import "dotenv/config";
+import http from "node:http";
+import { Readable } from "node:stream";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+
+const PORT = Number(process.env.PORT || 3000);
+const API_KEY = process.env.COINRANKING_API_KEY;
+
+if (!API_KEY) {
+  throw new Error("COINRANKING_API_KEY is missing");
+}
+
+const ASSETS = new Set([
+  "Qwsogvtv82FCd", // BTC
+  "razxDUgYGNAdQ"  // ETH
+]);
+
+const PAYMENT = {
+  provider: "Paybis",
+  transaction_id:
+    "0ff97fbb-4f66-41fc-9051-7934110a8e93",
+  source: {
+    currency: "USD",
+    amount: "10000"
+  },
+  destination: {
+    currency: "USDT",
+    amount: "9291.752619",
+    network: "Ethereum"
+  },
+  status: "Created",
+  verification: {
+    provider_confirmed: false,
+    blockchain_confirmed: false,
+    tx_hash: null,
+    recipient: null
+  }
+};
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
+
+  res.setHeader("X-Content-Type-Options", "nosniff");
+
+  // 1. Health check
+  if (url.pathname === "/health" && req.method === "GET") {
+    res.writeHead(200, {
+      "Content-Type": "application/json"
+    });
+    return res.end(JSON.stringify({
+      service: "ETPC",
+      status: "online",
+      timestamp: new Date().toISOString()
+    }));
+  }
+
+  // 2. Paybis payment record
+  if (url.pathname === "/api/payment" && req.method === "GET") {
+    res.writeHead(200, {
+      "Content-Type": "application/json",
+      "Cache-Control": "no-store"
+    });
+
+    return res.end(JSON.stringify(PAYMENT, null, 2));
+  }
+
+  // 3. Ethereum verification readiness
+  if (
+    url.pathname === "/api/payment/verification" &&
+    req.method === "GET"
+  ) {
+    res.writeHead(200, {
+      "Content-Type": "application/json"
+    });
+
+    return res.end(JSON.stringify({
+      status: "not_verified",
+      reason: "Ethereum transaction hash and recipient address are required",
+      transaction_id: PAYMENT.transaction_id
+    }));
+  }
+
+  // 4. Coinranking SSE proxy
+  if (url.pathname !== "/stream/rates") {
+    res.writeHead(404).end("Not found");
+    return;
+  }
+
+  if (req.method !== "GET") {
+    res.writeHead(405).end("Method not allowed");
+    return;
+  }
+
+  const uuids = url.searchParams.getAll("currency-uuids[]");
+
+  if (
+    uuids.length === 0 ||
+    uuids.length > 2 ||
+    uuids.some(id => !ASSETS.has(id)) ||
+    new Set(uuids).size !== uuids.length
+  ) {
+    res.writeHead(400).end("Invalid currency UUIDs");
+    return;
+  }
+
+  const controller = new AbortController();
+
+  res.once("close", () => {
+    controller.abort();
+  });
+
+  try {
+    const params = new URLSearchParams();
+
+    for (const id of uuids) {
+      params.append("currency-uuids[]", id);
+    }
+
+    const upstream = await fetch(
+      "https://api.coinranking.com/v2/real-time/sse/rates?" +
+      params.toString(),
+      {
+        headers: {
+          "x-access-token": API_KEY,
+          "Accept": "text/event-stream"
+        },
+        signal: controller.signal
+      }
+    );
+
+    if (!upstream.ok || !upstream.body) {
+      if (!res.destroyed) {
+        res.writeHead(upstream.status || 502).end(
+          "Coinranking upstream error"
+        );
+      }
+      return;
+    }
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "X-Accel-Buffering": "no"
+    });
+
+    Readable.fromWeb(upstream.body)
+      .on("error", () => {
+        if (!res.destroyed) res.end();
+      })
+      .pipe(res);
+
+  } catch (error) {
+    if (!res.destroyed && error.name !== "AbortError") {
+      res.writeHead(502).end("SSE connection failed");
+    }
+  }
+});
+
+server.listen(PORT, () => {
+  console.log(`ETPC Backend: http://localhost:${PORT}`);
+});
+
+ETPC Dashboard — public/index.html
+Create a live status and price display page 
+
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ETPC Monitor</title>
+  <style>
+    body {
+      background: #101114;
+      color: white;
+      font-family: Arial, sans-serif;
+      padding: 24px;
+    }
+    .panel {
+      background: #202228;
+      border-radius: 14px;
+      padding: 18px;
+      margin: 14px 0;
+    }
+    .value {
+      font-size: 25px;
+      font-weight: bold;
+    }
+    .muted { color: #aab0bb; }
+  </style>
+</head>
+<body>
+  <h1>ETPC Monitor</h1>
+
+  <div class="panel">
+    <h3>BTC / ETH Live Rates</h3>
+    <p id="connection" class="muted">Connecting...</p>
+    <div id="rates">Waiting for rates...</div>
+  </div>
+
+  <div class="panel">
+    <h3>Paybis Payment</h3>
+    <p id="payment-status">Loading...</p>
+    <div id="payment"></div>
+  </div>
+
+  <script>
+    const connection =
+      document.getElementById("connection");
+
+    const rates =
+      document.getElementById("rates");
+
+    const stream = new EventSource(
+      "/stream/rates?currency-uuids%5B%5D=Qwsogvtv82FCd&currency-uuids%5B%5D=razxDUgYGNAdQ"
+    );
+
+    stream.onopen = () => {
+      connection.textContent = "SSE Connected";
+    };
+
+    stream.onmessage = (event) => {
+      try {
+        const data = JSON.parse(event.data);
+
+        if (data.type === "rate") {
+          const name =
+            data.currencyUuid === "Qwsogvtv82FCd"
+              ? "BTC"
+              : data.currencyUuid === "razxDUgYGNAdQ"
+              ? "ETH"
+              : data.currencyUuid;
+
+          const item = document.createElement("p");
+          item.textContent =
+            `${name}: ${data.price} | Volume: ${data.volume}`;
+
+          rates.prepend(item);
+
+          while (rates.children.length > 10) {
+            rates.lastElementChild.remove();
+          }
+        }
+      } catch (error) {
+        console.error("SSE parse error", error);
+      }
+    };
+
+    stream.onerror = () => {
+      connection.textContent = "SSE reconnecting / unavailable";
+    };
+
+    async function loadPayment() {
+      const response = await fetch("/api/payment");
+      const data = await response.json();
+
+      document.getElementById("payment-status")
+        .textContent = "Status: " + data.status;
+
+      document.getElementById("payment").textContent =
+        `${data.source.amount} USD → ` +
+        `${data.destination.amount} USDT (${data.destination.network})`;
+    }
+
+    loadPayment().catch(console.error);
+  </script>
+</body>
+</html>
+
+Getting Started 
+
+npm install
+npm start
+
+Open the Dashboard: 
+http://localhost:3000
+Test API: 
+Endpoint Function
+/health Check Server
+/api/payment Read Paybis transactions
+/api/payment/verification Check confirmation readiness
+/stream/rates Get BTC/ETH prices 
+
+Added Dashboard Services
+In server.mjs, add import: import { readFile } from "node:fs/promises";
+
+Add this section before the 404 condition: if (
+  (url.pathname === "/" || url.pathname === "/index.html") &&
+  req.method === "GET"
+) {
+  try {
+    const html = await readFile(
+      new URL("./public/index.html", import.meta.url)
+    );
+
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8"
+    });
+
+    return res.end(html);
+  } catch {
+    res.writeHead(500).end("Dashboard unavailable");
+    return;
+  }
+}
+
+
+
+
+
+
+
+
+
+
+
+
