@@ -1,0 +1,263 @@
+New system structure
+ETPC Backend
+Node.js API + SSE
+SQLite
+Payment + Rate History
+Ethereum RPC
+USDT Transfer Verification
+ETPC Dashboard
+Monitoring + Verification Status 
+
+Add dependencies Edit package.json 
+
+
+{
+  "name": "etpc-backend",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "dependencies": {
+    "better-sqlite3": "^12.0.0",
+    "dotenv": "^16.4.7"
+  }
+}
+
+Use Node.js 22 or higher for this kit and install: npm install 
+
+Create an SQLite database Create a database.mjs file 
+
+
+import Database from "better-sqlite3";
+
+export const db = new Database("data/etpc.db");
+
+db.pragma("journal_mode = WAL");
+db.pragma("foreign_keys = ON");
+
+db.exec(`
+CREATE TABLE IF NOT EXISTS payments (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  provider TEXT NOT NULL,
+  transaction_id TEXT UNIQUE NOT NULL,
+  source_currency TEXT NOT NULL,
+  source_amount TEXT NOT NULL,
+  destination_currency TEXT NOT NULL,
+  destination_amount TEXT NOT NULL,
+  network TEXT NOT NULL,
+  status TEXT NOT NULL,
+  tx_hash TEXT,
+  recipient TEXT,
+  created_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS rates (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  currency_uuid TEXT NOT NULL,
+  price TEXT NOT NULL,
+  volume TEXT,
+  recorded_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS verifications (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  payment_id INTEGER NOT NULL,
+  tx_hash TEXT NOT NULL,
+  result TEXT NOT NULL,
+  confirmations INTEGER DEFAULT 0,
+  checked_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY(payment_id) REFERENCES payments(id)
+);
+`);
+
+export const saveRate = db.prepare(`
+  INSERT INTO rates (currency_uuid, price, volume)
+  VALUES (?, ?, ?)
+`);
+
+export const saveVerification = db.prepare(`
+  INSERT INTO verifications
+  (payment_id, tx_hash, result, confirmations)
+  VALUES (?, ?, ?, ?)
+`);
+
+export function initializePayment() {
+  db.prepare(`
+    INSERT OR IGNORE INTO payments (
+      provider,
+      transaction_id,
+      source_currency,
+      source_amount,
+      destination_currency,
+      destination_amount,
+      network,
+      status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    "Paybis",
+    "0ff97fbb-4f66-41fc-9051-7934110a8e93",
+    "USD",
+    "10000",
+    "USDT",
+    "9291.752619",
+    "Ethereum",
+    "Created"
+  );
+}
+
+initializePayment();
+
+USDT ERC-20 Verification System
+Create a verify.mjs file
+The system will check: 
+Ethereum Transaction Hash
+Transaction Receipt status
+USDT Contract Address
+USDT recipients
+Amount of USDT
+Number of Blockchain Confirmations 
+
+
+import { db, saveVerification } from "./database.mjs";
+
+const RPC = process.env.ETH_RPC_URL;
+
+// Official Tether USD contract on Ethereum Mainnet
+const USDT_CONTRACT =
+  "0xdAC17F958D2ee523a2206206994597C13D831ec7";
+
+const TRANSFER_TOPIC =
+  "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef";
+
+async function rpc(method, params) {
+  if (!RPC) throw new Error("Missing ETH_RPC_URL");
+
+  const response = await fetch(RPC, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method,
+      params
+    })
+  });
+
+  if (!response.ok) throw new Error("RPC HTTP error");
+
+  const result = await response.json();
+
+  if (result.error) {
+    throw new Error(result.error.message);
+  }
+
+  return result.result;
+}
+
+export async function verifyUSDT(txHash, recipient) {
+  if (!/^0x[a-fA-F0-9]{64}$/.test(txHash)) {
+    throw new Error("Invalid Ethereum TX Hash");
+  }
+
+  if (!/^0x[a-fA-F0-9]{40}$/.test(recipient)) {
+    throw new Error("Invalid recipient address");
+  }
+
+  const payment = db.prepare(`
+    SELECT * FROM payments
+    WHERE transaction_id = ?
+  `).get("0ff97fbb-4f66-41fc-9051-7934110a8e93");
+
+  if (!payment) throw new Error("Payment not found");
+
+  const [receipt, latestHex] = await Promise.all([
+    rpc("eth_getTransactionReceipt", [txHash]),
+    rpc("eth_blockNumber", [])
+  ]);
+
+  if (!receipt) {
+    return {
+      status: "pending",
+      message: "Transaction receipt not available"
+    };
+  }
+
+  if (receipt.status !== "0x1") {
+    return {
+      status: "failed",
+      message: "Ethereum transaction failed"
+    };
+  }
+
+  const latest = BigInt(latestHex);
+  const block = BigInt(receipt.blockNumber);
+
+  const confirmations = Number(latest - block + 1n);
+
+  const recipientTopic =
+    "0x" + recipient.slice(2).toLowerCase().padStart(64, "0");
+
+  const expectedAmount =
+    9291752619n; // 9,291.752619 USDT, 6 decimals
+
+  const transfers = receipt.logs.filter(log =>
+    log.address.toLowerCase() === USDT_CONTRACT.toLowerCase() &&
+    log.topics[0]?.toLowerCase() === TRANSFER_TOPIC &&
+    log.topics[2]?.toLowerCase() === recipientTopic
+  );
+
+  const received = transfers.reduce(
+    (sum, log) => sum + BigInt(log.data),
+    0n
+  );
+
+  const amountMatches = received === expectedAmount;
+
+  const verified =
+    confirmations >= 12 && amountMatches;
+
+  const result = {
+    status: verified ? "confirmed" : "not_verified",
+    confirmations,
+    expected: "9291.752619",
+    received: (Number(received) / 1e6).toFixed(6),
+    recipient,
+    tx_hash: txHash,
+    amount_matches: amountMatches
+  };
+
+  saveVerification.run(
+    payment.id,
+    txHash,
+    result.status,
+    confirmations
+  );
+
+  return result;
+}
+
+API for viewing history
+Add GET Endpoint: if ( 
+  url.pathname === "/api/rates/history" && 
+  req.method === "GET" 
+) { 
+  const history = db.prepare(`
+    SELECT * 
+    FROM rates
+    ORDER BY id DESC
+    LIMIT 100
+  `).all(); 
+
+  res.writeHead(200, { 
+    "Content-Type": "application/json" 
+  }); 
+
+  return res.end(JSON.stringify(history)); 
+}​
+
+To record the price, call saveRate.run(currencyUuid, price, volume) from the SSE reader on the server without sending the API Key to the browser. 
